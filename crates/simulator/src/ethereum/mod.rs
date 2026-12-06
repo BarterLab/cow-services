@@ -19,6 +19,7 @@ pub mod contracts;
 #[derive(Clone)]
 pub struct Ethereum {
     web3: Web3,
+    gas_estimation_web3: Web3,
     inner: Arc<Inner>,
 }
 
@@ -41,6 +42,7 @@ impl Ethereum {
     ) -> Self {
         Self {
             web3: web3.clone(),
+            gas_estimation_web3: web3.clone(),
             inner: Arc::new(Inner {
                 chain,
                 contracts: Contracts::new(web3.clone(), chain, addresses),
@@ -49,6 +51,12 @@ impl Ethereum {
                 tx_gas_limit,
             }),
         }
+    }
+
+    /// Override only `eth_estimateGas`; access lists and traces keep their original provider.
+    pub fn with_gas_estimation_provider(mut self, provider: ethrpc::AlloyProvider) -> Self {
+        self.gas_estimation_web3.provider = provider;
+        self
     }
 
     #[instrument(skip(self), ret(level = Level::DEBUG))]
@@ -82,7 +90,8 @@ impl Ethereum {
     /// the provided label.
     pub fn with_metric_label(&self, label: String) -> Self {
         Self {
-            web3: self.web3.labeled(label),
+            web3: self.web3.labeled(&label),
+            gas_estimation_web3: self.gas_estimation_web3.labeled(label),
             ..self.clone()
         }
     }
@@ -150,7 +159,7 @@ impl Ethereum {
         };
 
         let estimated_gas = self
-            .web3
+            .gas_estimation_web3
             .provider
             .estimate_gas(tx)
             .overrides_opt(overrides)

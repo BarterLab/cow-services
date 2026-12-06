@@ -99,6 +99,7 @@ fn state_override_block_param(block: Option<StateOverrideBlock>) -> BlockId {
 #[derive(Clone)]
 pub struct Ethereum {
     web3: Web3,
+    gas_estimation_web3: Web3,
     inner: Arc<Inner>,
 }
 
@@ -186,8 +187,19 @@ impl Ethereum {
                 state_overrider,
                 tx_gas_limit,
             }),
+            gas_estimation_web3: web3.clone(),
             web3,
         }
+    }
+
+    /// Override only `eth_estimateGas`; other RPC calls keep their original provider.
+    pub fn with_gas_estimation_provider(mut self, provider: ethrpc::AlloyProvider) -> Self {
+        self.gas_estimation_web3.provider = provider;
+        self
+    }
+
+    pub fn gas_estimation_provider(&self) -> &ethrpc::AlloyProvider {
+        &self.gas_estimation_web3.provider
     }
 
     pub fn chain(&self) -> Chain {
@@ -210,7 +222,8 @@ impl Ethereum {
     /// the provided label.
     pub fn with_metric_label(&self, label: String) -> Self {
         Self {
-            web3: self.web3.labeled(label),
+            web3: self.web3.labeled(&label),
+            gas_estimation_web3: self.gas_estimation_web3.labeled(label),
             ..self.clone()
         }
     }
@@ -351,7 +364,7 @@ impl Ethereum {
         let tx = self.simulation_transaction(tx, None).await?;
 
         let estimate = self
-            .web3
+            .gas_estimation_web3
             .provider
             .estimate_gas(tx)
             .overrides_opt(state_overrides.cloned());
@@ -381,7 +394,7 @@ impl Ethereum {
         let block_overrides = context.block_overrides(base_fee);
         let tx = self.simulation_transaction(tx, base_fee).await?;
         let gas: alloy::primitives::U64 = self
-            .web3
+            .gas_estimation_web3
             .provider
             .raw_request("eth_estimateGas".into(), (
                 &tx, context.base_block_id(), context.state_overrides(), &block_overrides,
@@ -701,6 +714,7 @@ impl From<Ethereum> for simulator::Ethereum {
             eth.current_block().clone(),
             eth.tx_gas_limit().0,
         )
+        .with_gas_estimation_provider(eth.gas_estimation_provider().clone())
     }
 }
 
@@ -723,6 +737,19 @@ mod rpc_tests {
         let result = match request["method"].as_str().unwrap() {
             "eth_createAccessList" => json!({"accessList": [], "gasUsed": "0x5208"}),
             "eth_estimateGas" => json!("0x1234"),
+            "eth_chainId" => json!("0x1"),
+            "eth_gasPrice" => json!("0x77359400"),
+            "eth_call" => json!(format!("0x{:064x}", 1)),
+            "eth_getBlockByNumber" => {
+                let mut block: alloy::rpc::types::Block = Default::default();
+                block.header.inner.number = 26_000_000;
+                block.header.hash = eth::B256::repeat_byte(0x11);
+                block.header.inner.gas_limit = 30_000_000;
+                block.header.inner.gas_used = 15_000_000;
+                block.header.inner.base_fee_per_gas = Some(1_000_000_000);
+                block.header.inner.timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+                serde_json::to_value(block).unwrap()
+            }
             "trace_call" => json!({"output": "0x", "trace": [{
                 "type": "call",
                 "action": {"callType": "call", "from": tx["from"], "to": tx["to"], "gas": tx["gas"], "input": "0x", "value": "0x0"},
@@ -771,13 +798,17 @@ mod rpc_tests {
     #[tokio::test]
     async fn simulation_requests_use_one_bounded_latest_call_each() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap())
+        let url: url::Url = format!("http://{}", listener.local_addr().unwrap())
             .parse()
             .unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let gas_requests = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/", post(handle_rpc))
-            .with_state(requests.clone());
+            .with_state(requests.clone())
+            .merge(Router::new()
+                .route("/estimate", post(handle_rpc))
+                .with_state(gas_requests.clone()));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let eth = simulator::Ethereum::new(
             boundary::unbuffered_web3(&url),
@@ -800,8 +831,8 @@ mod rpc_tests {
             .await
             .unwrap();
         assert_eq!(simulator.gas(tx.clone()).await.unwrap(), 0x1234u64.into());
-        let tracing = simulator::Simulator::ethereum_trace(eth);
-        assert_eq!(tracing.gas(tx).await.unwrap(), 0x4567u64.into());
+        let tracing = simulator::Simulator::ethereum_trace(eth.clone());
+        assert_eq!(tracing.gas(tx.clone()).await.unwrap(), 0x4567u64.into());
 
         let calls = requests.lock().unwrap();
         assert_eq!(calls.len(), 3);
@@ -815,6 +846,73 @@ mod rpc_tests {
         assert_eq!(calls[2]["params"][1], json!(["trace"]));
         assert_eq!(calls[2]["params"][2], "latest");
         assert_eq!(calls[2]["params"][0]["gas"], format!("{:#x}", 8_000_000));
+        drop(calls);
+
+        let alternate = boundary::unbuffered_web3(&url.join("estimate").unwrap());
+        let eth = eth.with_gas_estimation_provider(alternate.provider)
+            .with_metric_label("isolated-gas-test".to_owned());
+        let overrides: StateOverride = serde_json::from_value(json!({
+            tx.from.to_string(): { "balance": "0xde0b6b3a7640000" },
+        })).unwrap();
+        eth.create_access_list(tx.clone()).await.unwrap();
+        assert_eq!(eth.estimate_gas(tx.clone(), Some(overrides.clone()), BlockId::number(26_000_000))
+            .await.unwrap(), 0x1234u64.into());
+        assert_eq!(eth.trace(tx.clone()).await.unwrap(), 0x4567u64.into());
+
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[3]["method"], "eth_createAccessList");
+        assert_eq!(calls[4]["method"], "trace_call");
+        let gas_calls = gas_requests.lock().unwrap();
+        assert_eq!(gas_calls.len(), 1);
+        assert_eq!(gas_calls[0]["method"], "eth_estimateGas");
+        assert_eq!(gas_calls[0]["params"][1], json!("0x18cba80"));
+        assert_eq!(gas_calls[0]["params"][2], serde_json::to_value(&overrides).unwrap());
+        assert_eq!(gas_calls[0]["params"][0]["gas"], format!("{:#x}", 10_000_000));
+        drop(gas_calls);
+        drop(calls);
+
+        let rpc = Rpc::try_new(RpcArgs {
+            url: url.clone(), max_batch_size: 0, max_concurrent_requests: 0,
+        }).await.unwrap();
+        let driver = Ethereum::new(rpc, Default::default(), &shared::current_block::Arguments {
+            block_stream_poll_interval: Some(std::time::Duration::from_secs(60)), node_ws_url: None,
+        }, 10_000_000u64.into(), &GasEstimatorType::Web3, GasPriceParameters {
+            min_priority_fee: eth::U256::from(1), max_fee_per_gas: eth::U256::from(10_000_000_000u64),
+            max_additional_tip: eth::U256::ZERO, additional_tip_factor: 0.0,
+        }).await.with_gas_estimation_provider(boundary::unbuffered_web3(&url.join("estimate").unwrap()).provider)
+            .with_metric_label("driver-isolated-gas-test".to_owned());
+        let first_driver_call = requests.lock().unwrap().len();
+        driver.create_access_list(tx.clone()).await.unwrap();
+        assert_eq!(driver.estimate_gas_with_state_overrides(tx.clone(), Some(&overrides),
+            Some(StateOverrideBlock::Number(26_000_000))).await.unwrap(), 0x1234u64.into());
+        let target_timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 120;
+        let context = SimulationContext::new(26_000_000, eth::B256::repeat_byte(0x11),
+            26_000_001, target_timestamp, overrides.clone()).unwrap();
+        assert_eq!(driver.estimate_gas_with_simulation_context(tx.clone(), &context)
+            .await.unwrap(), 0x1234u64.into());
+        assert_eq!(simulator::Simulator::ethereum(driver).gas(tx).await.unwrap(), 0x1234u64.into());
+
+        let calls = requests.lock().unwrap();
+        let driver_calls = &calls[first_driver_call..];
+        assert!(driver_calls.iter().all(|call| call["method"] != "eth_estimateGas"));
+        for method in ["eth_createAccessList", "eth_gasPrice", "eth_getBlockByNumber"] {
+            assert!(driver_calls.iter().any(|call| call["method"] == method));
+        }
+        let gas_calls = gas_requests.lock().unwrap();
+        assert_eq!(gas_calls.len(), 4);
+        assert!(gas_calls.iter().all(|call| call["method"] == "eth_estimateGas"));
+        assert_eq!(gas_calls[1]["params"][1], json!("0x18cba80"));
+        assert_eq!(gas_calls[1]["params"][2], serde_json::to_value(&overrides).unwrap());
+        assert_eq!(gas_calls[2]["params"][1], json!({
+            "blockHash": eth::B256::repeat_byte(0x11), "requireCanonical": true,
+        }));
+        assert_eq!(gas_calls[2]["params"][2], serde_json::to_value(overrides).unwrap());
+        assert_eq!(gas_calls[2]["params"][3], json!({
+            "number": eth::U256::from(26_000_001), "time": eth::U256::from(target_timestamp),
+            "baseFeePerGas": eth::U256::from(1_000_000_000),
+        }));
+        assert_eq!(gas_calls[3]["params"][1], "latest");
         server.abort();
     }
 }
