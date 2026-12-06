@@ -53,7 +53,8 @@ impl Ethereum {
         }
     }
 
-    /// Override only `eth_estimateGas`; access lists and traces keep their original provider.
+    /// Override only `eth_estimateGas`; access lists and traces keep their
+    /// original provider.
     pub fn with_gas_estimation_provider(mut self, provider: ethrpc::AlloyProvider) -> Self {
         self.gas_estimation_web3.provider = provider;
         self
